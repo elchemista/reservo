@@ -1,6 +1,8 @@
 # The directory Mix will write compiled artifacts to.
 /_build/
 
+/.elixir_ls/
+
 # If you run "mix test --cover", coverage assets end up here.
 /cover/
 
@@ -16,9 +18,10 @@
 # If the VM crashes, it generates a dump, let's ignore it too.
 erl_crash.dump
 
+PIANO.md
+
 # Also ignore archive artifacts (built via "mix archive.build").
 *.ez
 
 # Ignore package tarball (built via "mix hex.build").
 reservo-*.tar
-

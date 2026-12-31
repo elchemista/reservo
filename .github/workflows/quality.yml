@@ -1,0 +1,50 @@
+name: Quality
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MIX_ENV: test
+      RESERVO_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/reservo_test
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: reservo_test
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d reservo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20.5'
+      - run: mix deps.get --check-locked
+      - name: Format, compilation and ExUnit with PostgreSQL
+        run: mix precommit
+      - name: Credo
+        run: mix credo --strict
+      - name: Dialyzer
+        run: mix dialyzer
+      - name: Run examples
+        run: |
+          mix run examples/booking_flow.exs
+          mix run examples/basic.exs
+          mix run examples/engine_rules.exs
+          mix run examples/portal_filters.exs

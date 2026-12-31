@@ -7,22 +7,29 @@ defmodule Reservo.MixProject do
       version: "0.1.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
-      deps: deps()
+      deps: deps(),
+      aliases: [precommit: ["format --check-formatted", "compile --warnings-as-errors", "test"]]
     ]
   end
 
-  # Run "mix help compile.app" to learn about applications.
+  def cli, do: [preferred_envs: [precommit: :test]]
+
   def application do
     [
-      extra_applications: [:logger]
+      mod: {Reservo.Application, []},
+      extra_applications: [:logger, :crypto]
     ]
   end
 
-  # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      # {:dep_from_hexpm, "~> 0.3.0"},
-      # {:dep_from_git, git: "https://github.com/elixir-lang/my_dep.git", tag: "0.1.0"}
+      {:ecto_sql, "~> 3.13", optional: true},
+      {:postgrex, "~> 0.23", optional: true},
+      {:jason, "~> 1.4", optional: true},
+      {:telemetry, "~> 1.0"},
+      {:tz, "~> 0.28"},
+      {:credo, "~> 1.7.19", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4.9", only: [:dev, :test], runtime: false}
     ]
   end
 end
