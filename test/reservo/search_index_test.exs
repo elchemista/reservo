@@ -333,6 +333,75 @@ defmodule Reservo.SearchIndexTest do
     assert {:ok, %{source: :index, entries: []}} = Reservo.search(engine, :all, %{window: window})
   end
 
+  @tag capture_log: true
+  test "a crash during warm-up leaves reads on storage until a successful reload", %{
+    engine: engine,
+    window: window
+  } do
+    resource(engine, "boat-a", 8, "Sorrento", [{"standard", 180_000}])
+    {:ok, %{events: [event]}} = Reservo.block(%{engine | dispatch: :deferred}, "boat-a", window)
+    {ObservedStore, {store, _}} = engine.storage
+    drain_snapshot_notifications()
+    :ok = :sys.suspend(store)
+
+    try do
+      start_supervised!({Index, engine: engine, interval: 120_000})
+      assert_receive {:storage_snapshot, worker}, 1_000
+      :ok = Reservo.dispatch(engine, event)
+
+      assert %{ready?: false, refreshing?: true, generation: nil, resource_count: 0} =
+               Index.status(engine.index)
+
+      Process.exit(worker, :kill)
+      await(fn -> not Index.status(engine.index).refreshing? end)
+    after
+      :ok = :sys.resume(store)
+    end
+
+    assert %{ready?: false, generation: nil} = Index.status(engine.index)
+
+    assert {:ok, %{source: :storage, entries: []}} =
+             Reservo.search(engine, :all, %{window: window})
+
+    assert :ok = Index.reload(engine.index)
+    assert %{ready?: true, resource_count: 1} = Index.status(engine.index)
+    assert {:ok, %{source: :index, entries: []}} = Reservo.search(engine, :all, %{window: window})
+  end
+
+  test "a multi-page rebuild preserves unchanged offers and picks up silent additions", %{
+    engine: engine,
+    window: window
+  } do
+    silent = %{engine | dispatch: :deferred}
+    resource(silent, "a-first", 8, "Sorrento", [{"standard", 180_000}])
+    resource(silent, "z-last", 8, "Napoli", [{"standard", 120_000}])
+    warm_index(engine)
+    original = Index.status(engine.index).generation
+
+    # Cross the 512-row scan boundary and the 128-row incremental refresh limit.
+    for i <- 1..511 do
+      resource(silent, "new-#{i}", 4, "Napoli", [])
+    end
+
+    resource(silent, "new-offer", 8, "Roma", [{"standard", 140_000}])
+
+    assert :ok = Index.reload(engine.index)
+    assert %{ready?: true, resource_count: 514, generation: current} = Index.status(engine.index)
+    refute current == original
+
+    assert {:ok, %{source: :index, entries: entries}} =
+             Reservo.search(engine, :all, %{window: window, sort: :total})
+
+    assert ids(entries) == [
+             {"z-last", "standard"},
+             {"new-offer", "standard"},
+             {"a-first", "standard"}
+           ]
+
+    assert {:ok, %{entries: ^entries}} =
+             Reservo.search(engine, :all, %{window: window, sort: :total, source: :storage})
+  end
+
   test "full reconciliation catches changes without local events", %{
     engine: engine,
     window: window

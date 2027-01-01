@@ -42,6 +42,8 @@ engine = Reservo.new(
 )
 ```
 
+Su più Machine aggiungere `cluster: {Group, Yat.Groups}` al motore e avviare Group e `Reservo.Cluster` prima dell'indice. Mantenere `id: :yat_catalog` e lo stesso database e prefisso su tutti i nodi. La [guida al cluster](CLUSTER.md) descrive scoperta DNS, recupero e prove su Fly.io.
+
 La tabella delle barche di YAT conserva l'ID della risorsa Reservo. Due offerte sulla stessa barca possono avere listini diversi e condividono il calendario. L'applicazione conserva mandati, visibilità, titolarità e accesso alle pratiche. Per ogni ricerca calcola dal contesto autenticato una selezione di coppie `{resource_id, rate_plan_id}`. Usare `:all` per una lettura interna autorizzata sull'intero inventario.
 
 A mezzanotte a Roma l'indice fa avanzare la finestra. Le ricerche oltre i sei mesi passano a PostgreSQL. Per chiudere anche la vendita oltre quel limite, restituire `maximum_advance_months: 6` nelle regole delle sole barche interessate. Per una barca disponibile dal 1º giugno al 30 settembre compreso usare `available_from: ~D[2027-06-01]` e `available_until: ~D[2027-10-01]`. La risorsa fuori finestra mantiene in ETS solo ID, revisione e fuso. Lo storico resta disponibile nel database.
@@ -175,7 +177,7 @@ Il runtime di YAT costruisce lo scope e la chiave di idempotenza dal comando aut
 
 L'esempio eseguibile come modulo mostra la composizione con `Repo.transact/1` e la modalità di dispatch differita. All'inizio della transazione imposta `REPEATABLE READ`. Il chiamante può ripetere una transazione interrotta da `:transaction_retry` usando gli stessi identificativi del comando. [Esempio](../examples/host_transaction.exs)
 
-Nel callback di autorizzazione verificare attore, mandato e versione del preventivo. Il callback di consegna scrive il riferimento all'attività titolare e accoda un job Oban nello stesso repository. La chiave persistente di consegna include ID dell'evento, risorsa, destinatario e canale. Il worker esegue il broadcast con `Reservo.dispatch/2` dopo il commit. Prima di inviare su un canale esterno ricontrolla l'accesso e lo stato corrente della pratica. [Eventi e avvisi](EVENTI.md)
+Nel callback di autorizzazione verificare attore, mandato e versione del preventivo. Il callback di consegna scrive il riferimento all'attività titolare e accoda un job Oban nello stesso repository. La chiave persistente di consegna include ID dell'evento, risorsa, destinatario e canale. Affidare al worker la pubblicazione con `Reservo.dispatch/2` dopo il commit. In questa configurazione il chiamante evita una seconda pubblicazione. Saltare l'accodamento per le ricevute con `replayed?: true`. Prima di inviare su un canale esterno ricontrolla l'accesso e lo stato corrente della pratica. [Eventi e avvisi](EVENTI.md)
 
 Il vecchio portale contiene il watcher, la risoluzione dell'armatore e gli esempi di sottoscrizione. [Mappa di yat_portale](PORTALE.md#dove-nasce-un-cambiamento)
 

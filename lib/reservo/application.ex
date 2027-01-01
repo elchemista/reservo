@@ -8,7 +8,8 @@ defmodule Reservo.Application do
       [
         {Registry,
          keys: :duplicate, name: Reservo.Registry, partitions: System.schedulers_online()},
-        {Registry, keys: :unique, name: Reservo.Index.Registry}
+        {Registry, keys: :unique, name: Reservo.Index.Registry},
+        {Registry, keys: :unique, name: Reservo.Cluster.Registry}
       ],
       strategy: :one_for_one,
       name: Reservo.Supervisor

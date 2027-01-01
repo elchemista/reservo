@@ -1,6 +1,6 @@
 defmodule Reservo.Events do
   @moduledoc false
-  alias Reservo.{Engine, Event}
+  alias Reservo.{Cluster, Engine, Event}
 
   def subscribe(%Engine{id: instance}, {type, id} = topic)
       when type in [:resource, :booking] and is_binary(id) do
@@ -18,7 +18,16 @@ defmodule Reservo.Events do
   def unsubscribe(%Engine{id: instance}, topic),
     do: Registry.unregister(Reservo.Registry, {instance, topic})
 
-  def dispatch(%Engine{id: instance}, %Event{schema_version: 1} = event) do
+  def dispatch(%Engine{} = engine, %Event{schema_version: 1} = event) do
+    dispatch_local(engine.id, event)
+    Cluster.broadcast(engine, event)
+  end
+
+  def dispatch(_, %Event{}), do: {:error, :unsupported_event_version}
+  def dispatch(_, _), do: {:error, :invalid_event}
+
+  # Incoming events end here. Never forward a received signal to the cluster.
+  def dispatch_local(instance, %Event{schema_version: 1} = event) do
     Registry.dispatch(Reservo.Registry, {instance, :changes}, fn indexes ->
       Enum.each(indexes, fn {pid, counter} ->
         # Readers must see the pending write even before the index handles its mailbox.
@@ -37,9 +46,6 @@ defmodule Reservo.Events do
 
     :ok
   end
-
-  def dispatch(_, %Event{}), do: {:error, :unsupported_event_version}
-  def dispatch(_, _), do: {:error, :invalid_event}
 
   defp signal(instance, topic, revision),
     do: broadcast({instance, topic}, {:reservo, instance, topic, revision})

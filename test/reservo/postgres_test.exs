@@ -1,11 +1,14 @@
 Code.require_file("../../examples/host_transaction.exs", __DIR__)
+Code.require_file("../support/postgres_repo_helper.exs", __DIR__)
 
 defmodule Reservo.PostgresTest do
   use ExUnit.Case, async: false
 
   alias Reservo.Examples.HostTransaction
+  alias Reservo.PostgresTest.Repo
   alias Reservo.Resource.Input
-  alias Reservo.Storage.{ChangeSet, Page, Postgres, Receipt, Selector}
+  alias Reservo.Storage.{ChangeSet, Page, Postgres, Receipt, Selector, Slice}
+  alias Reservo.Storage.Postgres.{Names, Payload}
 
   @database_url System.get_env("RESERVO_TEST_DATABASE_URL")
   if is_nil(@database_url),
@@ -13,10 +16,6 @@ defmodule Reservo.PostgresTest do
 
   @now ~U[2032-01-01 10:00:00Z]
   @window %{from: ~U[2032-06-01 10:00:00Z], to: ~U[2032-06-01 13:00:00Z]}
-
-  defmodule Repo do
-    use Ecto.Repo, otp_app: :reservo, adapter: Ecto.Adapters.Postgres
-  end
 
   defmodule Migration do
     use Ecto.Migration
@@ -46,6 +45,8 @@ defmodule Reservo.PostgresTest do
 
     {:ok, schema: schema, engine: Reservo.new(repo: Repo, prefix: schema)}
   end
+
+  use Reservo.Storage.ContractTest, adapter: Postgres
 
   test "search uses authorized pairs, filter values and the latest tariff", %{engine: engine} do
     register(engine, "search-a", "primary")
@@ -106,11 +107,11 @@ defmodule Reservo.PostgresTest do
     register(engine, "scan-a", "primary")
     register(engine, "scan-b", "primary")
 
-    {:ok, reader} =
+    {:ok, {reader, cursor}} =
       Postgres.snapshot([repo: Repo, prefix: schema], fn reader ->
         selector = %Selector{mode: :inventory}
 
-        assert {:ok, %{entries: [{_, revision}], cursor: cursor}} =
+        assert {:ok, %{entries: [{first_id, revision}], cursor: cursor}} =
                  Postgres.scan(reader, selector, %Page{limit: 1})
 
         assert is_integer(revision)
@@ -119,10 +120,170 @@ defmodule Reservo.PostgresTest do
         assert {:error, :invalid_cursor} =
                  Postgres.scan(reader, %Selector{mode: :search}, %Page{limit: 1, cursor: cursor})
 
-        {:ok, reader}
+        assert {:ok, %{entries: [{next_id, _}]}} =
+                 Postgres.scan(reader, selector, %Page{limit: 1, cursor: cursor})
+
+        assert next_id > first_id
+        {:ok, {reader, cursor}}
       end)
 
+    assert {:error, :invalid_cursor} =
+             Postgres.snapshot([repo: Repo, prefix: schema], fn fresh ->
+               Postgres.scan(fresh, %Selector{mode: :inventory}, %Page{limit: 1, cursor: cursor})
+             end)
+
     assert {:error, :snapshot_expired} = Postgres.fetch(reader, {:resource, "scan-a"})
+  end
+
+  test "empty or malformed selections never widen the set of authorized resources", %{
+    engine: engine,
+    schema: schema
+  } do
+    register(engine, "restricted", "primary")
+    {:ok, _} = Reservo.confirm(engine, booking("restricted", "restricted-booking"))
+    opts = [repo: Repo, prefix: schema]
+
+    assert {:ok, :checked} =
+             Postgres.snapshot(opts, fn reader ->
+               assert {:ok, %{entries: [], cursor: nil}} =
+                        Postgres.scan(reader, %Selector{selection: []}, %Page{})
+
+               for selection <- [:invalid, ["restricted"], [{"restricted", nil}]] do
+                 assert {:error, :invalid_query} =
+                          Postgres.scan(reader, %Selector{selection: selection}, %Page{})
+               end
+
+               assert {:error, :invalid_query} =
+                        Postgres.scan(reader, %Selector{}, %Page{limit: 0})
+
+               assert {:ok, []} = Postgres.load(reader, [], %Slice{})
+
+               assert {:error, :not_found} =
+                        Postgres.load(reader, ["restricted", "missing"], %Slice{})
+
+               assert {:ok, [%{allocations: [_], rate_plans: []}]} =
+                        Postgres.load(reader, ["restricted"], %Slice{selection: []})
+
+               {:ok, :checked}
+             end)
+  end
+
+  test "corrupt payloads fail both point and batch reads without returning partial data", %{
+    engine: engine,
+    schema: schema
+  } do
+    register(engine, "intact", "primary")
+    register(engine, "broken", "primary")
+    {:ok, resource} = Reservo.get_resource(engine, "broken")
+    corrupt = [<<131, 255>>, Payload.encode(%{}), Payload.encode(resource) <> "trailing"]
+
+    assert {:error, :undo} =
+             Repo.transact(fn ->
+               Repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+
+               for payload <- corrupt do
+                 Repo.query!(
+                   "UPDATE #{schema}.reservo_resources SET payload = $1 WHERE id = $2",
+                   [payload, "broken"]
+                 )
+
+                 assert {:error, :unavailable} = Reservo.get_resource(engine, "broken")
+
+                 assert {:error, :unavailable} =
+                          Postgres.snapshot([repo: Repo, prefix: schema], fn reader ->
+                            Postgres.load(reader, ["intact", "broken"], %Slice{})
+                          end)
+               end
+
+               {:error, :undo}
+             end)
+
+    assert {:ok, ^resource} = Reservo.get_resource(engine, "broken")
+  end
+
+  test "a host transaction needs snapshot isolation and survives a failed read", %{
+    engine: engine,
+    schema: schema
+  } do
+    assert {:ok, :checked} =
+             Repo.transact(fn ->
+               Repo.query!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+               assert {:error, :snapshot_isolation} = Reservo.get_resource(engine, "missing")
+               {:ok, :checked}
+             end)
+
+    assert {:ok, :checked} =
+             Repo.transact(fn ->
+               Repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+
+               assert {:error, :unavailable} =
+                        Postgres.snapshot([repo: Repo, prefix: schema], fn _ ->
+                          Repo.query!("SELECT 1 / 0")
+                        end)
+
+               assert [[1]] = Repo.query!("SELECT 1").rows
+               {:ok, :checked}
+             end)
+  end
+
+  test "rolling back a migration affects only the selected schema", %{schema: schema, engine: e} do
+    other = schema <> "_other"
+    Repo.query!("CREATE SCHEMA #{other}")
+    on_exit(fn -> Repo.query!("DROP SCHEMA IF EXISTS #{other} CASCADE") end)
+    :ok = Ecto.Migrator.up(Repo, 1, Migration, prefix: other, log: false)
+    isolated = Reservo.new(repo: Repo, prefix: other)
+    register(isolated, "isolated", "primary")
+    register(e, "original", "primary")
+    :ok = Ecto.Migrator.down(Repo, 1, Migration, prefix: other, log: false)
+    assert {:error, :migration_required} = Reservo.get_resource(isolated, "isolated")
+    assert {:ok, _} = Reservo.get_resource(e, "original")
+  end
+
+  test "schema names preserve embedded quotes and reject truncation or invalid bytes" do
+    assert Names.table(~s(my"schema), :bookings) == ~s("my""schema"."reservo_bookings")
+
+    for prefix <- ["", String.duplicate("x", 64), <<255>>, "tenant" <> <<0>>] do
+      assert_raise ArgumentError, fn -> Names.table(prefix, :bookings) end
+    end
+  end
+
+  @tag :distributed
+  if not Node.alive?() or not :net_kernel.longnames(),
+    do: @tag(skip: "run with elixir --name reservo_test@127.0.0.1 -S mix test")
+
+  test "disconnected BEAM nodes cannot commit competing bookings from the same revision", %{
+    engine: engine
+  } do
+    peer = Reservo.TestPeer.start()
+    repo_file = Path.expand("../support/postgres_repo_helper.exs", __DIR__)
+    :peer.call(peer, Code, :require_file, [repo_file])
+    repo = {Repo, url: @database_url, log: false, pool_size: 2}
+    {:ok, _} = :peer.call(peer, Supervisor, :start_child, [Reservo.Supervisor, repo])
+    assert [] = :peer.call(peer, Node, :list, [])
+
+    register(engine, "partition", "primary")
+    local = booking("partition", "local")
+    remote = booking("partition", "remote")
+
+    # Pin a stale snapshot on this node, then commit on the isolated VM.
+    assert {:error, :transaction_retry} =
+             Repo.transact(fn ->
+               Repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+               assert {:ok, %{revision: 2}} = Reservo.get_resource(engine, "partition")
+
+               assert {:ok, %{replayed?: false}} =
+                        :peer.call(peer, Reservo, :confirm, [engine, remote])
+
+               assert {:ok, %{revision: 2}} = Reservo.get_resource(engine, "partition")
+               Reservo.confirm(engine, local)
+             end)
+
+    assert {:error, :slot_taken} = Reservo.confirm(engine, local)
+    assert {:error, :not_found} = Reservo.get_receipt(engine, "operator", "local")
+    assert {:ok, %{replayed?: true, result: winner}} = Reservo.confirm(engine, remote)
+    assert {:ok, [^winner]} = Reservo.list_bookings(engine, "partition", @window)
+    assert {:ok, %{revision: 3}} = Reservo.get_resource(engine, "partition")
+    assert [] = :peer.call(peer, Node, :list, [])
   end
 
   test "a rollback removes the allocation and receipt without dispatching", %{engine: engine} do

@@ -15,7 +15,7 @@
 [![Dialyzer](https://img.shields.io/badge/Dialyzer-type%20checks-7055aa?style=flat-square)](#checks)
 [![Quality](https://github.com/elchemista/reservo/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/elchemista/reservo/actions/workflows/quality.yml)
 
-**[Try it](#quick-start) · [PostgreSQL](#postgresql) · [Search](#search) · [Booking API](#booking-api) · [Benchmarks](#benchmarks) · [Guides](#guides)**
+**[Try it](#quick-start) · [PostgreSQL](#postgresql) · [Search](#search) · [Booking API](#booking-api) · [Clustering](#run-on-multiple-nodes) · [Benchmarks](#benchmarks) · [Guides](#guides)**
 
 </div>
 
@@ -30,9 +30,10 @@ Imagine a catamaran offered through a marina, a hotel and a direct booking site.
 | Different schedules | Each boat, car or room has its own time zone, arrival days, hours, buffers and seasonal rules. |
 | A price you can explain | Quotes contain line items, required extras and any missing prices. Amounts use integer minor units. |
 | Fast discovery | An optional compressed ETS index narrows candidates by attributes and schedules. Calendar and price bitmaps speed up repeated checks. |
-| Safe writes | A PostgreSQL exclusion constraint prevents overlaps. Version checks protect changes. Retries reuse the original receipt. |
+| Safe writes | The shared storage adapter checks revisions and commits the booking and receipt together. PostgreSQL also enforces an exclusion constraint on occupied intervals. |
+| Multiple nodes | [Group](#run-on-multiple-nodes) forwards committed changes to local subscribers and ETS indexes. A periodic storage check repairs missed updates. |
 | Your own data model | Implement `Reservo.Resource` or `Reservo.Bookable`. Keep customer records, permissions, payments and notifications in your app. |
-| Another database | Implement the five callbacks of `Reservo.Storage`. The included memory adapter is useful for examples and tests. |
+| Another database | Implement the five callbacks of `Reservo.Storage` and run the [adapter contract tests](docs/STORAGE.md#5-prova-di-conformità-per-ogni-adapter). Memory is included for examples and tests. |
 
 ## Quick start
 
@@ -230,7 +231,7 @@ If a geographic index already exists, implement [`Reservo.Selection.member?/3`](
 | `hold/2`, `confirm_hold/4`, `confirm/2` | Protect a quote temporarily, convert a hold or book immediately. |
 | `get_booking/2`, `list_bookings/3` | Retrieve one booking or the latest versions overlapping a resource and time range. |
 | `reschedule/4`, `cancel/4` | Change or cancel the expected version atomically. |
-| `get_receipt/3`, `subscribe/2`, `dispatch/2` | Recover a write and notify local consumers of committed changes. |
+| `get_receipt/3`, `subscribe/2`, `dispatch/2` | Recover a write, subscribe to revisions and publish committed changes. |
 
 **Correct a guest count.** When the resource and interval are unchanged, Reservo keeps the original allocation, rechecks capacity and recalculates the price. A changed check-in schedule or closed sales do not prevent that correction.
 
@@ -263,6 +264,33 @@ end
 ```
 
 Subscriptions use the local OTP Registry. For a durable owner notification, store a job in the same transaction as the booking, deduplicate it by event ID and deliver it after commit. [Event contract](docs/EVENTI.md)
+
+### Run on multiple nodes
+
+**All writers for an inventory must share a store with an atomic `commit/2`.** Two machines can both see a free slot in ETS. The shared store decides which booking succeeds, even when the machines lose contact. Separate Memory processes have separate calendars.
+
+The default is `cluster: :local`. To forward committed changes over Distributed Elixir, add [Group](https://github.com/phoenixframework/group) as `{:group, "~> 0.3.2"}` in your host application. Start these children after your storage client on each connected node.
+
+```elixir
+engine = Reservo.new(
+  storage: {MyApp.Storage, store},
+  id: "fleet-production",
+  cluster: {Group, MyApp.Groups},
+  index: true
+)
+
+children = [
+  {Group, name: MyApp.Groups},
+  {Reservo.Cluster, engine: engine},
+  {Reservo.Index, engine: engine}
+]
+```
+
+Replace `storage: {MyApp.Storage, store}` with your own adapter configuration or `repo: MyApp.Repo` for PostgreSQL. Share one Group instance across engines. Use the same Group name and shard count on every node. Give each independent inventory a distinct, stable engine ID.
+
+The host connects the nodes. See the [Fly.io setup and two-node checklist](docs/CLUSTER.md) for private DNS discovery, release settings and troubleshooting. Group tracks receivers on connected nodes. Each receiver forwards revisions to its local subscribers and optional ETS index. The index periodically checks storage to repair missed changes. Use `source: :storage` for current results. Only a successful hold or confirmation reserves the interval.
+
+Standalone writes publish automatically. With `dispatch: :deferred` or a host transaction, call `Reservo.dispatch/2` once per new event after the outer commit. Skip replayed receipts. For durable delivery, [enqueue a job in that transaction](examples/host_transaction.exs).
 
 ## Per-resource rules and ETS
 
@@ -317,15 +345,23 @@ Run the [benchmark suite](docs/BENCHMARK_20K.md) against a dedicated test databa
 
 ## Checks
 
+For a quick local check run `mix deps.get` and `mix precommit`. Tests that need PostgreSQL skip when `RESERVO_TEST_DATABASE_URL` is missing. Distributed tests require a BEAM started with a long node name.
+
+To reproduce the [quality workflow](.github/workflows/quality.yml), create a disposable PostgreSQL database with permission to create schemas and install `btree_gist`. Run the following from the project root.
+
 ```sh
-mix deps.get
+export MIX_ENV=test
 export RESERVO_TEST_DATABASE_URL=postgres://localhost/reservo_test
-mix precommit
+mix deps.get --check-locked
+ERL_EPMD_ADDRESS=127.0.0.1 elixir --name reservo_test@127.0.0.1 \
+  --erl "-kernel inet_dist_use_interface {127,0,0,1}" -S mix precommit --cover
 mix credo --strict
 mix dialyzer
 ```
 
-The database must exist and allow temporary schemas and `btree_gist`. Without the URL the PostgreSQL tests are skipped. The [quality workflow](.github/workflows/quality.yml) provisions PostgreSQL and runs all three commands. In a host application's Ecto SQL Sandbox, check out a connection before any queries with `Ecto.Adapters.SQL.Sandbox.checkout(MyApp.Repo, isolation: "REPEATABLE READ")`.
+The full suite checks formatting and compilation, runs ExUnit and enforces **90% overall line coverage**. Open the per-module HTML reports in `cover/` to inspect missed lines. For the two-node cases alone, replace `precommit --cover` with `test --only distributed`. These cases exercise both connected nodes with Group and disconnected nodes with independent PostgreSQL pools.
+
+In a host application's Ecto SQL Sandbox, check out a connection before any queries with `Ecto.Adapters.SQL.Sandbox.checkout(MyApp.Repo, isolation: "REPEATABLE READ")`.
 
 ## Guides
 
@@ -333,6 +369,7 @@ The database must exist and allow temporary schemas and `btree_gist`. Without th
 | --- | --- |
 | Runnable examples | [Booking and retry](examples/booking_flow.exs) · [Boat and car](examples/basic.exs) · [Schedules](examples/engine_rules.exs) · [Portal filters](examples/portal_filters.exs) |
 | Rules and pricing | [Schedules and retention](docs/RULES.md) · [Pricing and extras](docs/PRICING.md) |
+| Clustering | [Fly.io setup, failure recovery and verification](docs/CLUSTER.md) · [Two-node tests](test/reservo/cluster_test.exs) |
 | Storage and notifications | [Adapter contracts](docs/STORAGE.md) · [Events and delivery](docs/EVENTI.md) · [Host transaction](examples/host_transaction.exs) |
 | Integration notes in Italian | [YAT and Spectre](docs/INTEGRAZIONE.md) · [Portal source map](docs/PORTALE.md) · [Detailed benchmarks](docs/BENCHMARK_20K.md) |
 | Source | [Public API](lib/reservo.ex) · [Search](lib/reservo/search.ex) · [PostgreSQL migration](lib/reservo/storage/postgres/migrations/v1.ex) |

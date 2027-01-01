@@ -1,11 +1,11 @@
 # Reservo · Come aggiungere un database o un tipo di risorsa
 
-[Configurazione](RULES.md) · [Sottoscrizioni e avvisi](EVENTI.md) · Contratti della prima versione. Vedi le firme in [Reservo.Storage](../lib/reservo/storage.ex).
+[Configurazione](RULES.md) · [Cluster e Fly.io](CLUSTER.md) · [Sottoscrizioni e avvisi](EVENTI.md) · Contratti della prima versione. Vedi le firme in [Reservo.Storage](../lib/reservo/storage.ex).
 
 | Voglio… | Cosa implemento |
 |---|---|
 | Usare PostgreSQL con il mio repository Ecto | Configuro l'adapter predefinito `Reservo.Storage.Postgres` |
-| Salvare e cercare gli stessi dati in MongoDB | Implemento le cinque funzioni del behaviour `Reservo.Storage` e preparo collezioni e indici |
+| Salvare e cercare gli stessi dati in MongoDB o DynamoDB | Implemento le cinque funzioni del behaviour `Reservo.Storage` e preparo collezioni e indici |
 | Prenotare un'auto descritta da una mia struct | Implemento `@behaviour Reservo.Resource` nella struct o in un modulo dedicato, oppure passo `Reservo.Resource.Input` |
 | Aggiungere un filtro come il numero di cabine | Dichiaro un attributo intero del mio catalogo e lo includo nella conversione |
 
@@ -179,13 +179,15 @@ Per le opzioni, `expires_at` è una scadenza reale. Una lettura ignora le occupa
 
 **MongoDB, esempio di adapter futuro.** Usare una sessione con letture coerenti. Per collezioni separate, in una [transazione multidocumento](https://www.mongodb.com/docs/manual/core/write-operations-atomicity/) aggiornare per ogni risorsa lo stesso documento con filtro su ID e revisione attesa, controllando il numero di documenti corrispondenti. Inserire poi prenotazione, occupazioni e ricevuta con indice univoco. Due inserimenti su documenti di prenotazione distinti possono altrimenti passare entrambi la verifica iniziale. Gestire i conflitti di scrittura e verificare la [configurazione richiesta per le transazioni](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/). Rifiutare all'avvio una configurazione incapace di rispettare il contratto.
 
+**DynamoDB, esempio di adapter futuro.** Concentrare le scritture dello stesso inventario in una regione. Verificare le occupazioni su una vista coerente e condizionare l’aggiornamento della risorsa alla revisione letta. Ogni modifica del calendario deve avanzarla. Nella stessa [`TransactWriteItems`](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html) includere le modifiche a prenotazione e occupazioni e l'inserimento condizionale della ricevuta. Per uno spostamento proteggere entrambe le risorse. Conservare la ricevuta per i retry applicativi anche oltre i 10 minuti di validità del token AWS. Se il comando supera i limiti della transazione, rifiutarlo senza dividerlo in scritture indipendenti.
+
 Una singola istanza usa un solo adapter autorevole per risorse, prezzi, occupazioni e comandi. L'atomicità riguarda questi dati. Un mandato conservato dall'host in PostgreSQL e una prenotazione in un database esterno richiederebbero un coordinamento applicativo distinto. In YAT entrambi restano nello stesso PostgreSQL.
 
 ### Eventi e sottoscrizioni
 
 Riferimenti per l'ascolto delle modifiche — [`Yat.Bookings.Repositories.Mongo.watch_status_changes/1`][src-23], [`Yat.Mongo.Utils.watch/3`][src-24] e [`Yat.SearchProjection.BoatWatcher.handle_cast/2`][src-25]. Per invalidare una chiave vedere [`Yat.SearchProjection.Cache.delete/2`][src-26].
 
-La registrazione degli eventi è parte di `commit/2`. Le sottoscrizioni locali sono indipendenti dal driver. Un adapter può anticipare l'aggiornamento dell'indice con un segnale nativo, lasciando a `scan/3` il recupero delle revisioni perse. Non serve aggiungere una callback obbligatoria di ascolto.
+La registrazione degli eventi è parte di `commit/2`. La [propagazione tra nodi](CLUSTER.md) si configura sul motore e lascia invariate le cinque callback. Le sottoscrizioni locali sono indipendenti dal driver. Un adapter può anticipare l'aggiornamento dell'indice con un segnale nativo, lasciando a `scan/3` il recupero delle revisioni perse. Non serve aggiungere una callback obbligatoria di ascolto.
 
 Per garantire l'avviso a un titolare offline serve una scrittura persistente nella transazione. YAT usa il proprio repository con l'adapter PostgreSQL e registra anche la consegna nella transazione esterna. Un adapter privo di transazione condivisa può offrire un'outbox atomica con un consumatore dedicato. La conformità alle cinque callback da sola non certifica la consegna esterna. Verificare a parte le [prove sugli eventi](EVENTI.md).
 
@@ -193,7 +195,22 @@ Per garantire l'avviso a un titolare offline serve una scrittura persistente nel
 
 Riprendere [`Yat.BookingsTest · L86`][src-27] per la normalizzazione degli esiti, [`Yat.Fleet.Sync.PolicyTest · L24`][src-28] per i campi protetti e [`Yat.TestSupport.CountingPricingProvider.quote/2`][src-29] per contare le chiamate. Altri casi nella [mappa dei test](PORTALE.md#test-da-adattare-prima-di-trasferire-codice).
 
-Preparare una suite ExUnit parametrizzata per modulo e configurazione. Il primo adapter in memoria serve da riferimento nei test. Eseguire anche le prove concorrenti con connessioni indipendenti al database reale di ciascun adapter.
+Includere [Reservo.Storage.ContractTest](../lib/reservo/storage/contract_test.ex) in un caso ExUnit. Fornire nel contesto un motore con accesso a uno storage di test dedicato. Le scritture usano processi indipendenti e devono poter eseguire il commit senza condividere una transazione. La suite lascia le risorse create nello storage. Esempi completi per [Memory](../test/reservo/memory_contract_test.exs) e [PostgreSQL](../test/reservo/postgres_test.exs).
+
+```elixir
+defmodule MyApp.StorageTest do
+  use ExUnit.Case
+
+  setup do
+    store = MyApp.TestStore.start!()
+    %{engine: Reservo.new(storage: {MyApp.Storage, store})}
+  end
+
+  use Reservo.Storage.ContractTest, adapter: MyApp.Storage
+end
+```
+
+La suite verifica la contesa su una fascia, i retry simultanei, il riuso della chiave con dati diversi, il rollback dopo un rilascio, i trasferimenti e la scadenza degli hold. Verificare anche la durabilità specifica del database, ad esempio dopo una disconnessione durante il commit. Tutte le prove devono funzionare con `cluster: :local`.
 
 - [ ] Registrare una barca e un'auto con lo stesso adapter. Verificare che dati privati e campi imprevisti rimangano fuori dalla persistenza.
 - [ ] Cambiare i dati fra due lotti. Lo snapshot corrente resta coerente, quello successivo vede la modifica. Un errore libera lettore e connessione.

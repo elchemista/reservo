@@ -36,8 +36,10 @@ jobs:
           otp-version: '29'
           elixir-version: '1.20.5'
       - run: mix deps.get --check-locked
-      - name: Format, compilation and ExUnit with PostgreSQL
-        run: mix precommit
+      - name: Format, compilation and coverage with PostgreSQL and two BEAM nodes
+        env:
+          ERL_EPMD_ADDRESS: '127.0.0.1'
+        run: elixir --name reservo_test@127.0.0.1 --erl "-kernel inet_dist_use_interface {127,0,0,1}" -S mix precommit --cover
       - name: Credo
         run: mix credo --strict
       - name: Dialyzer

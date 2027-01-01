@@ -59,7 +59,15 @@ topic = {:resource, "r_42"}
 - Usare un [Registry locale di Elixir](https://hexdocs.pm/elixir/Registry.html#module-using-as-a-pubsub) supervisionato e isolare le chiavi per istanza. Rendere idempotente la registrazione dello stesso processo sullo stesso argomento. Rimuovere la sottoscrizione al cambio di risorsa e ripristinarla al riavvio.
 - Iscriversi **prima** della lettura iniziale. Scartare revisioni già viste e accorpare quelle ravvicinate tenendo la più alta. Se l'indice è indietro, leggere dal database o attendere la revisione richiesta entro un limite. Ripetere la verifica dei diritti per ogni lettura.
 - Il processo che possiede la transazione pubblica solo dopo il commit definitivo. Se Reservo gestisce la transazione può pubblicare direttamente. Quando l'applicazione possiede la transazione usare la modalità differita e consegnare a `Reservo.dispatch(engine, event)` solo eventi confermati. Un esito intermedio resta privato anche se la chiamata interna ha restituito successo.
-- In un cluster, l'host inoltra il segnale ai nodi. Ogni nodo lo distribuisce localmente una volta, senza ritrasmetterlo al cluster. In YAT usare il PubSub già avviato. La LiveView passa dai contesti autorizzati. Niente sottoscrizioni costruite direttamente da parametri del browser.
+- La LiveView passa dai contesti autorizzati. Niente sottoscrizioni costruite direttamente da parametri del browser.
+
+### Propagazione tra nodi Elixir
+
+Per impostazione predefinita i segnali restano locali. Per attivare il cluster, aggiungere `{:group, "~> 0.3.2"}` all'applicazione e seguire [la configurazione di avvio e la verifica su due nodi](CLUSTER.md). L'host connette i nodi Erlang. [Group](https://github.com/phoenixframework/group) mantiene l'elenco dei processi iscritti. Ogni nodo avvia un [Reservo.Cluster](../lib/reservo/cluster.ex) per istanza, anche se non usa ETS. L'identità deve essere stabile e diversa per inventari distinti. Nei casi in cui le opzioni dello storage contengano PID o configurazioni locali assegnare esplicitamente `id:`.
+
+Il nodo che ha scritto distribuisce subito l'evento in locale e lo invia ai processi remoti della stessa istanza. Ogni destinatario aggiorna il proprio indice e i propri iscritti senza ritrasmetterlo. Non aggiungere un secondo inoltro via PubSub agli stessi eventi. Se il processo che conserva le iscrizioni di Group si riavvia, Reservo si iscrive di nuovo.
+
+L'elenco dei membri può essere incompleto durante un avvio o una partizione. Una connessione occupata o interrotta può far perdere il segnale. Gli errori di invio rilevati generano `[:reservo, :cluster, :dropped]` con misura `count` e metadato `reason`. Un commit riuscito resta valido. L'indice controlla le revisioni nello storage ogni 30 secondi per impostazione predefinita. Il controllo finale sulle prenotazioni resta in `Storage.commit/2`.
 
 ### Collegamento a ETS
 

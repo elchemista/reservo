@@ -22,6 +22,10 @@ defmodule Reservo do
   or `Reservo.Bookable`. Billing units and weekly pricing belong to rate plans.
   Set `index: [fields: ["type"], schedule: true]` and supervise `Reservo.Index`
   to index attributes and booking schedules. `max_search_days:` defaults to 3660.
+
+  Events stay local by default. To share them across connected nodes, pass
+  `cluster: {Group, MyApp.Groups}` and supervise `Reservo.Cluster`. Use the same
+  stable `:id` on all nodes sharing an inventory, even if adapter options differ.
   """
   @spec new(keyword()) :: Engine.t()
   def new(opts) when is_list(opts) do
@@ -46,6 +50,7 @@ defmodule Reservo do
       %Engine{
         id: id,
         storage: storage,
+        cluster: Reservo.Cluster.config!(Keyword.get(opts, :cluster, :local)),
         index: index,
         index_options: index_options,
         dispatch: Keyword.get(opts, :dispatch, :automatic),
@@ -266,7 +271,12 @@ defmodule Reservo do
   @spec unsubscribe(Engine.t(), topic()) :: :ok
   defdelegate unsubscribe(engine, topic), to: Events
 
-  @doc "Dispatches a committed event to local subscribers and the index."
+  @doc """
+  Dispatches a committed event locally and to the configured cluster.
+
+  In a host transaction call this only after the outer commit succeeds, once
+  for each event in a new receipt. Replayed commands need no dispatch.
+  """
   @spec dispatch(Engine.t(), Event.t()) ::
           :ok | {:error, :uncommitted_event | :unsupported_event_version | :invalid_event}
   def dispatch(%Engine{} = engine, event) do
